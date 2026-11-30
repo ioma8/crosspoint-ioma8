@@ -2,32 +2,91 @@
 #include <functional>
 #include <vector>
 
-#include "../Activity.h"
 #include "./FileBrowserActivity.h"
+#include "activities/Activity.h"
+#include "app/RecentBooksStore.h"
+#include "components/CoverGridHomeUi.h"
 #include "util/ButtonNavigator.h"
 
-struct RecentBook;
 struct Rect;
 
 class HomeActivity final : public Activity {
+  std::unique_ptr<CoverGridHomeUi> coverGridUi;
   ButtonNavigator buttonNavigator;
   int selectorIndex = 0;
   bool recentsLoading = false;
   bool recentsLoaded = false;
   bool firstRenderDone = false;
-  bool hasOpdsUrl = false;
+  bool hasOpdsServers = false;
+  bool hasPlugins = false;
+  // The home "library" slot (index 2) shows Plugins while the plugin system is
+  // enabled, otherwise OPDS when a server is configured. NONE hides the slot.
+  // NetworkModeSelectionActivity lists OPDS in exactly the other cases.
+  HomeMenuItem slotItem() const {
+    if (hasPlugins) return HomeMenuItem::PLUGINS;
+    return hasOpdsServers ? HomeMenuItem::OPDS_BROWSER : HomeMenuItem::NONE;
+  }
+  bool hasContinueReading = false;
+  int continueReadingProgress = -1;
   bool coverRendered = false;      // Track if cover has been rendered once
   bool coverBufferStored = false;  // Track if cover buffer is stored
-  bool validateRecentsAfterFirstRender = false;
   uint8_t* coverBuffer = nullptr;  // HomeActivity's own buffer for cover image
+  size_t coverBufferSize = 0;      // Bytes allocated to coverBuffer
+  // Output polarity the snapshot was taken in (night mode stores images pre-inverted).
+  bool coverBufferInverted = false;
+  // Logical rect last passed to drawRecentBookCover. The cover snapshot only
+  // needs to cover this region, not the entire framebuffer, so we cache the
+  // tile instead of all 48 KB. Set in render() before the call.
+  int coverRectX = 0;
+  int coverRectY = 0;
+  int coverRectW = 0;
+  int coverRectH = 0;
   std::vector<RecentBook> recentBooks;
-  void onSelectBook(const std::string& path);
+  const HomeMenuItem initialMenuItem;
+  const bool cleanInitialRefresh;
+  bool validateRecentsAfterFirstRender = false;
+  bool coverGridHydrated = false;
+
+  // Classic home inserts Games between File Transfer and Settings. Cover-grid
+  // tabs are drawn by CoverGridHomeUi and do not include that entry.
+  static int menuItemToIndex(HomeMenuItem item, HomeMenuItem slot, bool includeGames) {
+    int i = 0;
+    if (item == HomeMenuItem::FILE_BROWSER) return i;
+    ++i;
+    if (item == HomeMenuItem::LIBRARY) return i;
+    ++i;
+    if (slot != HomeMenuItem::NONE && item == slot) return i;
+    if (item == HomeMenuItem::PLUGINS) return 0;
+    if (slot != HomeMenuItem::NONE) ++i;
+    // File Transfer also opens the OPDS browser, so it returns there without its slot.
+    if (item == HomeMenuItem::FILE_TRANSFER || item == HomeMenuItem::OPDS_BROWSER) return i;
+    ++i;
+    if (includeGames) {
+      if (item == HomeMenuItem::GAMES) return i;
+      ++i;
+    }
+    if (item == HomeMenuItem::SETTINGS_MENU) return i;
+    return 0;
+  }
+
+  static HomeMenuItem indexToMenuItem(int idx, HomeMenuItem slot, bool includeGames) {
+    int i = 0;
+    if (idx == i++) return HomeMenuItem::FILE_BROWSER;
+    if (idx == i++) return HomeMenuItem::LIBRARY;
+    if (slot != HomeMenuItem::NONE && idx == i++) return slot;
+    if (idx == i++) return HomeMenuItem::FILE_TRANSFER;
+    if (includeGames && idx == i++) return HomeMenuItem::GAMES;
+    if (idx == i) return HomeMenuItem::SETTINGS_MENU;
+    return HomeMenuItem::NONE;
+  }
+  void onRecentBookSelected(const std::string& path);
   void onFileBrowserOpen();
-  void onRecentsOpen();
+  void onLibraryOpen();
   void onSettingsOpen();
   void onGamesOpen();
   void onFileTransferOpen();
   void onOpdsBrowserOpen();
+  void onPluginsOpen();
 
   int getMenuItemCount() const;
   bool storeCoverBuffer();    // Store frame buffer for cover image
@@ -36,12 +95,19 @@ class HomeActivity final : public Activity {
   void loadRecentBooks(int maxBooks);
   void loadRecentCovers(int coverHeight);
   bool validateRecentBookPaths();
+  void fillCoverGridFromLibrary();
+  void resolveGridCoverPaths();
+  void loadGridCover(RecentBook& book, int height, bool& showingLoading, Rect& popupRect);
 
  public:
-  explicit HomeActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
-      : Activity("Home", renderer, mappedInput) {}
+  explicit HomeActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+                        HomeMenuItem initialMenuItemValue = HomeMenuItem::NONE, bool cleanInitialRefresh = false)
+      : Activity("Home", renderer, mappedInput),
+        initialMenuItem(initialMenuItemValue),
+        cleanInitialRefresh(cleanInitialRefresh) {}
   void onEnter() override;
   void onExit() override;
   void loop() override;
   void render(RenderLock&&) override;
+  bool isHomeActivity() const override { return true; }
 };

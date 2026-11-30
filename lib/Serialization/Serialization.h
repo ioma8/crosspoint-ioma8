@@ -3,28 +3,40 @@
 
 #include <cstdint>
 #include <iostream>
+#include <limits>
+#include <string>
 
 namespace serialization {
 constexpr uint32_t MAX_CACHE_STRING_LEN = 65536;
 
 template <typename T>
-static void writePod(std::ostream& os, const T& value) {
+void writePod(std::ostream& os, const T& value) {
   os.write(reinterpret_cast<const char*>(&value), sizeof(T));
 }
 
 template <typename T>
-static void writePod(FsFile& file, const T& value) {
+void writePod(HalFile& file, const T& value) {
   file.write(reinterpret_cast<const uint8_t*>(&value), sizeof(T));
 }
 
 template <typename T>
-static void readPod(std::istream& is, T& value) {
+bool tryWritePod(HalFile& file, const T& value) {
+  return file.write(reinterpret_cast<const uint8_t*>(&value), sizeof(T)) == sizeof(T);
+}
+
+template <typename T>
+void readPod(std::istream& is, T& value) {
   is.read(reinterpret_cast<char*>(&value), sizeof(T));
 }
 
 template <typename T>
-static void readPod(FsFile& file, T& value) {
+void readPod(HalFile& file, T& value) {
   file.read(reinterpret_cast<uint8_t*>(&value), sizeof(T));
+}
+
+template <typename T>
+bool tryReadPod(HalFile& file, T& value) {
+  return file.read(reinterpret_cast<uint8_t*>(&value), sizeof(T)) == sizeof(T);
 }
 
 inline void writeString(std::ostream& os, const std::string& s) {
@@ -33,10 +45,15 @@ inline void writeString(std::ostream& os, const std::string& s) {
   os.write(s.data(), len);
 }
 
-inline void writeString(FsFile& file, const std::string& s) {
+inline void writeString(HalFile& file, const std::string& s) {
   const uint32_t len = s.size();
   writePod(file, len);
   file.write(reinterpret_cast<const uint8_t*>(s.data()), len);
+}
+
+inline bool tryWriteString(HalFile& file, const std::string& s) {
+  const uint32_t len = s.size();
+  return tryWritePod(file, len) && (len == 0 || file.write(reinterpret_cast<const uint8_t*>(s.data()), len) == len);
 }
 
 inline void readString(std::istream& is, std::string& s) {
@@ -57,7 +74,7 @@ inline void readString(std::istream& is, std::string& s) {
   }
 }
 
-inline void readString(FsFile& file, std::string& s) {
+inline void readString(HalFile& file, std::string& s) {
   uint32_t len = 0;
   readPod(file, len);
   if (len > MAX_CACHE_STRING_LEN) {
@@ -73,7 +90,7 @@ inline void readString(FsFile& file, std::string& s) {
   }
 }
 
-inline bool readString(FsFile& file, std::string& s, const uint32_t maxLen) {
+inline bool readString(HalFile& file, std::string& s, const uint32_t maxLen) {
   uint32_t len = 0;
   readPod(file, len);
   if (len > maxLen || len > MAX_CACHE_STRING_LEN) {
@@ -92,6 +109,7 @@ inline bool readString(FsFile& file, std::string& s, const uint32_t maxLen) {
   }
   return true;
 }
+
 // Deterministic string hash function (FNV-1a 64-bit).
 // Returns the same value for identical input across all program invocations.
 // Unlike std::hash<std::string>, this is NOT randomized per process — critical
@@ -103,5 +121,18 @@ inline uint64_t fnvHash64(const std::string& s) {
     hash *= 1099511628211ull;
   }
   return hash;
+}
+
+inline bool tryReadString(HalFile& file, std::string& s, const size_t maxLength) {
+  uint32_t len = 0;
+  if (!tryReadPod(file, len)) return false;
+  const int remaining = file.available();
+  if (static_cast<size_t>(len) > maxLength || static_cast<size_t>(len) > s.max_size() ||
+      len > static_cast<uint32_t>(std::numeric_limits<int>::max()) || remaining < 0 ||
+      len > static_cast<uint32_t>(remaining)) {
+    return false;
+  }
+  s.resize(len);
+  return len == 0 || file.read(&s[0], len) == static_cast<int>(len);
 }
 }  // namespace serialization
