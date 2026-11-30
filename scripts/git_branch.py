@@ -1,9 +1,9 @@
 """
-PlatformIO pre-build script: inject CROSSPOINT_VERSION for generated builds.
+PlatformIO pre-build script: inject git branch and short SHA into
+CROSSPOINT_VERSION for development environments.
 
-Results in a version string like:  1.1.0-dev+feat-koysnc-xpath
-Release builds use CROSSPOINT_RELEASE_VERSION when set, falling back to the
-base version from platformio.ini for local builds.
+Results in a version string like:  1.1.0-dev-feat-kosync-xpath-05c6cf8
+Release environments are unaffected; they set CROSSPOINT_VERSION in the ini.
 """
 
 import configparser
@@ -16,29 +16,51 @@ def warn(msg):
     print(f'WARNING [git_branch.py]: {msg}', file=sys.stderr)
 
 
-def get_git_branch(project_dir):
+def run_git_value(project_dir, args, label):
     try:
-        branch = subprocess.check_output(
-            ['git', 'rev-parse', '--abbrev-ref', 'HEAD'],
+        value = subprocess.check_output(
+            ['git', *args],
             text=True, stderr=subprocess.PIPE, cwd=project_dir
         ).strip()
-        # Detached HEAD — show the short SHA instead
-        if branch == 'HEAD':
-            branch = subprocess.check_output(
-                ['git', 'rev-parse', '--short', 'HEAD'],
-                text=True, stderr=subprocess.PIPE, cwd=project_dir
-            ).strip()
         # Strip characters that would break a C string literal
-        return ''.join(c for c in branch if c not in '"\\')
+        return ''.join(c for c in value if c not in '"\\')
     except FileNotFoundError:
-        warn('git not found on PATH; branch suffix will be "unknown"')
+        warn(f'git not found on PATH; {label} suffix will be "unknown"')
         return 'unknown'
     except subprocess.CalledProcessError as e:
-        warn(f'git command failed (exit {e.returncode}): {e.stderr.strip()}; branch suffix will be "unknown"')
+        warn(
+            f'git command failed (exit {e.returncode}): '
+            f'{e.stderr.strip()}; {label} suffix will be "unknown"'
+        )
         return 'unknown'
-    except Exception as e:
-        warn(f'Unexpected error reading git branch: {e}; branch suffix will be "unknown"')
+    except OSError as e:
+        warn(
+            f'OS error reading git {label}: {e}; '
+            f'{label} suffix will be "unknown"'
+        )
         return 'unknown'
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        warn(
+            f'Unexpected error reading git {label}: {e}; '
+            f'{label} suffix will be "unknown"'
+        )
+        return 'unknown'
+
+
+def get_git_branch(project_dir):
+    branch = run_git_value(
+        project_dir, ['rev-parse', '--abbrev-ref', 'HEAD'], 'branch'
+    )
+    # Detached HEAD has no branch name.
+    if branch == 'HEAD':
+        return 'detached'
+    return branch
+
+
+def get_git_short_sha(project_dir):
+    return run_git_value(
+        project_dir, ['rev-parse', '--short', 'HEAD'], 'short SHA'
+    )
 
 
 def get_base_version(project_dir):
@@ -47,27 +69,63 @@ def get_base_version(project_dir):
         warn(f'platformio.ini not found at {ini_path}; base version will be "0.0.0"')
         return '0.0.0'
     config = configparser.ConfigParser()
-    config.read(ini_path)
+    config.read(ini_path, encoding='utf-8')
     if not config.has_option('crosspoint', 'version'):
         warn('No [crosspoint] version in platformio.ini; base version will be "0.0.0"')
         return '0.0.0'
     return config.get('crosspoint', 'version')
 
 
+DEV_ENVS = (
+    'default', 'debug', 'sticky', 'x4pro', 'x4c', 'metalio_eink4', 'papermono', 'eego_a4', 'picco', 'onepage'
+)
+
+
+def drop_version_define(env):
+    flags = env.get('BUILD_FLAGS')
+    if flags:
+        kept = []
+        for flag in flags:
+            text = flag if isinstance(flag, str) else str(flag)
+            if 'CROSSPOINT_VERSION' in text:
+                continue
+            kept.append(flag)
+        env.Replace(BUILD_FLAGS=kept)
+
+
 def inject_version(env):
     pio_env = env['PIOENV']
-    if pio_env not in ('default', 'debug', 'gh_release'):
+    # Date-tag and draft releases pass the tag (for example v2026.04.16-note)
+    # as CROSSPOINT_VERSION. Without the variable, release envs keep the
+    # version from platformio.ini.
+    release_version = os.environ.get('CROSSPOINT_RELEASE_VERSION', '').strip()
+    if release_version and 'gh_release' in pio_env:
+        drop_version_define(env)
+        env.Append(CPPDEFINES=[('CROSSPOINT_VERSION', f'\\"{release_version}\\"')])
+        print(f'CrossPoint build version: {release_version}')
+        return
+
+    # Only applies to development environments; release envs set the
+    # version via build_flags in platformio.ini and are unaffected.
+    if pio_env not in DEV_ENVS:
         return
 
     project_dir = env['PROJECT_DIR']
     base_version = get_base_version(project_dir)
-    if pio_env == 'gh_release':
-        version_string = os.environ.get('CROSSPOINT_RELEASE_VERSION', base_version)
-    else:
-        branch = get_git_branch(project_dir)
-        version_string = f'{base_version}-dev+{branch}'
+    branch = get_git_branch(project_dir)
+    short_sha = get_git_short_sha(project_dir)
+    version_string = f'{base_version}-dev-{branch}-{short_sha}'
 
-    env.Append(CPPDEFINES=[('CROSSPOINT_VERSION', f'\\"{version_string}\\"')])
+    def add_version(build_env, node):
+        # Only these translation units depend on Git metadata. Keep library and
+        # reader objects reusable when the branch or commit changes.
+        if b'CROSSPOINT_VERSION' not in node.srcnode().get_contents():
+            return node
+        version_env = build_env.Clone()
+        version_env.Append(CPPDEFINES=[('CROSSPOINT_VERSION', f'\\"{version_string}\\"')])
+        return version_env.Object(node)
+
+    env.AddBuildMiddleware(add_version)
     print(f'CrossPoint build version: {version_string}')
 
 
@@ -79,7 +137,9 @@ try:
     inject_version(env)     # noqa: F821  # type: ignore[name-defined]
 except NameError:
     class _Env(dict):
-        def Append(self, **_): pass
+        def AddBuildMiddleware(self, _):
+            # Validation mode only reports the computed version.
+            return None
 
     _project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     inject_version(_Env({'PIOENV': 'default', 'PROJECT_DIR': _project_dir}))

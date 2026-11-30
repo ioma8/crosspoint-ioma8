@@ -3,7 +3,7 @@
 #include <functional>
 #include <string>
 
-#include "../Activity.h"
+#include "activities/Activity.h"
 #include "app/MappedInputManager.h"
 
 class BmpViewerActivity final : public Activity {
@@ -15,5 +15,13 @@ class BmpViewerActivity final : public Activity {
   void loop() override;
 
  private:
+  void loadSiblingImages();
+  void doSetSleepCover();
+  bool canSetSleepCover() const;
+  bool renderImage();
+  bool saveJpegSleepCover();
+
   std::string filePath;
+  std::vector<std::string> siblingImages;
+  int currentImageIndex = -1;
 };
