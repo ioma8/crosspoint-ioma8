@@ -34,7 +34,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -137,9 +141,40 @@ bool commandEquals(const char* cmd, const char* expected) {
   return strlen(expected) == len && strncmp(cmd, expected, len) == 0;
 }
 
-void handleSerialCommand(const char* line) {
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+bool parseSerialNumber(const char* start, const char* end, long& value) {
+  char* next = nullptr;
+  errno = 0;
+  value = strtol(start, &next, 10);
+  return next != start && next == end && errno != ERANGE && value >= 0;
+}
+
+const char* skipSerialSpace(const char* text) {
+  while (*text == ' ' || *text == '\t') {
+    ++text;
+  }
+  return text;
+}
+
+// True when text begins with word as a whole token. rest points just after the word.
+bool serialWordEquals(const char* text, const char* word, const char*& rest) {
+  text = skipSerialSpace(text);
+  const size_t length = strlen(word);
+  if (strncmp(text, word, length) != 0) {
+    return false;
+  }
+  if (text[length] != '\0' && text[length] != ' ' && text[length] != '\t') {
+    return false;
+  }
+  rest = text + length;
+  return true;
+}
+#endif
+
+// Returns true when a KEY command injected a remote click (counts as user activity).
+bool handleSerialCommand(const char* line) {
   if (strncmp(line, "CMD:", 4) != 0) {
-    return;
+    return false;
   }
 
   const char* cmd = line + 4;
@@ -149,13 +184,106 @@ void handleSerialCommand(const char* line) {
     uint8_t* buf = display.getFrameBuffer();
     logSerial.write(buf, bufferSize);
     logSerial.printf("SCREENSHOT_END\n");
+    return false;
   }
+
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+  const char* rest = nullptr;
+  if (serialWordEquals(cmd, "KEY", rest)) {
+    // CMD:KEY CONFIRM|BACK|HOME|NEXT|PREV: one click, as from a page turner.
+    rest = skipSerialSpace(rest);
+    char key[16];
+    size_t length = 0;
+    while (rest[length] != '\0' && rest[length] != ' ' && rest[length] != '\t') {
+      if (length + 1 >= sizeof(key)) {
+        logSerial.print("KEY_ERR\n");
+        return false;
+      }
+      key[length] = static_cast<char>(toupper(static_cast<unsigned char>(rest[length])));
+      ++length;
+    }
+    key[length] = '\0';
+    if (*skipSerialSpace(rest + length) != '\0') {
+      logSerial.print("KEY_ERR\n");
+      return false;
+    }
+    const RemoteButton button = strcmp(key, "CONFIRM") == 0 ? RemoteButton::Confirm
+                                 : strcmp(key, "BACK") == 0 ? RemoteButton::Back
+                                 : strcmp(key, "HOME") == 0 ? RemoteButton::Home
+                                 : strcmp(key, "NEXT") == 0 ? RemoteButton::Next
+                                 : strcmp(key, "PREV") == 0 ? RemoteButton::Previous
+                                                            : RemoteButton::None;
+    const bool accepted = mappedInputManager.injectRemoteClick(button);
+    logSerial.print(accepted ? "KEY_OK\n" : "KEY_ERR\n");
+    return accepted;
+  }
+  if (serialWordEquals(cmd, "LIGHT", rest)) {
+    // CMD:LIGHT percent: frontlight brightness, 0 = off. Not saved.
+    long percent = 0;
+    const char* end = rest + strlen(rest);
+    while (end > rest && (end[-1] == ' ' || end[-1] == '\t')) {
+      --end;
+    }
+    if (Frontlight.present() && parseSerialNumber(rest, end, percent) && percent <= 100) {
+      if (percent > 0) {
+        Frontlight.setBrightness(static_cast<uint8_t>(percent));
+      }
+      Frontlight.setOn(percent > 0);
+      logSerial.print("LIGHT_OK\n");
+    } else {
+      logSerial.print("LIGHT_ERR\n");
+    }
+    return false;
+  }
+  if (serialWordEquals(cmd, "TAP", rest)) {
+    // CMD:TAP fx fy [ms]: touch at a fraction (0..1) of the screen as it is shown, from the
+    // top left, held ms milliseconds (default: lifted on the next loop pass).
+    float fx = -1.0f;
+    float fy = -1.0f;
+    long holdMs = 0;
+    int afterX = 0;
+    int afterY = 0;
+    const char* end = rest + strlen(rest);
+    while (end > rest && (end[-1] == ' ' || end[-1] == '\t')) {
+      --end;
+    }
+    if (sscanf(rest, "%f%n %f%n", &fx, &afterX, &fy, &afterY) == 2 &&
+        isspace(static_cast<unsigned char>(rest[afterX])) && fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1 &&
+        (rest + afterY == end ||
+         (isspace(static_cast<unsigned char>(rest[afterY])) && parseSerialNumber(rest + afterY, end, holdMs)))) {
+      // Inverse of GfxRenderer::tapToLogical's orientation mapping.
+      float nx = fx;
+      float ny = fy;
+      switch (renderer.getOrientation()) {
+        case GfxRenderer::Portrait:
+          nx = fy;
+          ny = 1.0f - fx;
+          break;
+        case GfxRenderer::PortraitInverted:
+          nx = 1.0f - fy;
+          ny = fx;
+          break;
+        case GfxRenderer::LandscapeClockwise:
+          nx = 1.0f - fx;
+          ny = 1.0f - fy;
+          break;
+        default:
+          break;
+      }
+      logSerial.print(gpio.injectTap(nx, ny, static_cast<unsigned long>(holdMs)) ? "TAP_OK\n" : "TAP_ERR\n");
+    } else {
+      logSerial.print("TAP_ERR\n");
+    }
+  }
+#endif
+  return false;
 }
 
-void processSerialCommands() {
+bool processSerialCommands() {
   static char serialCommandBuffer[SERIAL_COMMAND_BUFFER_SIZE] = {};
   static size_t serialCommandLength = 0;
   static bool droppingSerialCommand = false;
+  bool remoteActed = false;
 
   while (logSerial.available() > 0) {
     const int value = logSerial.read();
@@ -170,7 +298,9 @@ void processSerialCommands() {
     if (ch == '\n') {
       if (!droppingSerialCommand) {
         serialCommandBuffer[serialCommandLength] = '\0';
-        handleSerialCommand(serialCommandBuffer);
+        if (handleSerialCommand(serialCommandBuffer)) {
+          remoteActed = true;
+        }
       }
       serialCommandLength = 0;
       droppingSerialCommand = false;
@@ -188,6 +318,7 @@ void processSerialCommands() {
 
     serialCommandBuffer[serialCommandLength++] = ch;
   }
+  return remoteActed;
 }
 }  // namespace
 
@@ -523,16 +654,18 @@ static bool joinWifiForSleep(const bool showPopup) {
   return true;
 }
 
+constexpr pluginevents::DrainLimits SLEEP_DRAIN_LIMITS{4, 15000};
+
 // Plugin-event delivery on the way into deep sleep. sleep.enter is delivered
 // now — over the live connection, or by bringing WiFi up when a plugin
 // subscribes (e.g. fetching a fresh /sleep.bmp so THIS sleep shows it — the
 // drain runs before goToSleep() renders the sleep screen). The connect path
-// is bounded (join deadline + drain event budget), skipped on low battery,
-// and sleep is never blocked on the network: a failed join or delivery just
-// sleeps with the previous image and the queued events retry on the next
-// drain (at-least-once). The caller's WiFi shutdown tears the radio down
-// either way. Deferrable events already queued (reader.exit) ride along in
-// the same drain.
+// is skipped on low battery. After joining, the drain runs within
+// SLEEP_DRAIN_LIMITS; blocking SDK DNS/TCP connect can exceed its deadline.
+// A failed join or delivery keeps the previous image, and queued events retry
+// on the next drain (at-least-once). The caller's WiFi shutdown tears the
+// radio down either way. Deferrable events already queued (reader.exit) ride
+// along in the same drain.
 static void deliverSleepPluginEvents(const bool allowNetwork) {
   // Activity-owned state must be queued before sleep.enter and before this
   // same-sleep drain. The hook is idempotent with ordinary activity teardown.
@@ -560,7 +693,7 @@ static void deliverSleepPluginEvents(const bool allowNetwork) {
     return;
   }
   if (WiFi.status() == WL_CONNECTED) {
-    pluginevents::drain(&renderer);
+    pluginevents::drain(&renderer, 4, SLEEP_DRAIN_LIMITS);
     return;
   }
   // Any connect-flagged queued event justifies the join, not only
@@ -570,7 +703,7 @@ static void deliverSleepPluginEvents(const bool allowNetwork) {
     LOG_INF("SLP", "Sleep events not delivered: no queued event asks for a connection");
     return;
   }
-  if (joinWifiForSleep(true)) pluginevents::drain(&renderer);
+  if (joinWifiForSleep(true)) pluginevents::drain(&renderer, 4, SLEEP_DRAIN_LIMITS);
 }
 
 // Sync On Sleep: syncs the book the reader was showing. Runs after the sleep
@@ -1095,7 +1228,7 @@ void loop() {
   scene.pageShown = homeShown || remoteContext;
   scene.storageBusy = activityManager.requiresExclusiveStorageLoop();
   scene.wifiOn = WiFi.getMode() != WIFI_MODE_NULL;
-  const bool remoteActed = bleturner::tick(scene);
+  bool remoteActed = bleturner::tick(scene);
 
   if (activityManager.requiresExclusiveStorageLoop()) {
     // USB Drive handed the raw SD card to the host. Do not run screenshots,
@@ -1145,7 +1278,7 @@ void loop() {
 
   // Handle incoming serial commands,
   // nb: we use logSerial from logging to avoid deprecation warnings
-  processSerialCommands();
+  remoteActed |= processSerialCommands();
 
   // Check for any user activity (button press or release) or active background work
   static unsigned long lastActivityTime = millis();
@@ -1200,7 +1333,12 @@ void loop() {
   const bool powerDoubleClickEnabled =
       CrossPointSettings::hasPowerDoubleClick() && SETTINGS.doublePwrBtn != CrossPointSettings::IGNORE;
 
+#if defined(CROSSPOINT_NO_AUTO_SLEEP) && CROSSPOINT_NO_AUTO_SLEEP
+  // CROSSPOINT_NO_AUTO_SLEEP=1 keeps the device awake on a test bench; the power key still sleeps it.
+  const unsigned long sleepTimeoutMs = 0;
+#else
   const unsigned long sleepTimeoutMs = SETTINGS.getSleepTimeoutMs();
+#endif
   if (sleepTimeoutMs > 0 && millis() - lastActivityTime >= sleepTimeoutMs) {
     LOG_DBG("SLP", "Auto-sleep triggered after %lu ms of inactivity", sleepTimeoutMs);
     enterDeepSleep(true);
