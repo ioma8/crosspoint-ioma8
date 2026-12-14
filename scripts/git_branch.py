@@ -77,7 +77,8 @@ def get_base_version(project_dir):
 
 
 DEV_ENVS = (
-    'default', 'debug', 'sticky', 'x4pro', 'x4c', 'metalio_eink4', 'papermono', 'eego_a4', 'picco', 'onepage'
+    'default', 'debug', 'sticky', 'ws397', 'x4pro', 'x4c', 'metalio_eink4', 'papermono', 'eego_a4', 'picco',
+    'onepage'
 )
 
 
