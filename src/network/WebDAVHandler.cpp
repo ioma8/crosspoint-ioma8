@@ -1,17 +1,20 @@
 #include "WebDAVHandler.h"
 
-#include <Epub.h>
 #include <FsHelpers.h>
 #include <HalStorage.h>
+#include <HiddenItems.h>
+#include <LibraryBuilder.h>
 #include <Logging.h>
-#include <esp_task_wdt.h>
+
+#include "ClippingStore.h"
+#include "ProtectedPaths.h"
+#include "util/BookCacheUtils.h"
+#include "util/TaskWatchdog.h"
 
 #include <memory>
 #include <new>
 
 namespace {
-const char* HIDDEN_ITEMS[] = {"System Volume Information", "XTCache"};
-constexpr size_t HIDDEN_ITEMS_COUNT = sizeof(HIDDEN_ITEMS) / sizeof(HIDDEN_ITEMS[0]);
 constexpr size_t DAV_FILE_NAME_BUFFER_SIZE = 500;
 constexpr size_t DAV_COPY_BUFFER_SIZE = 256;
 #ifndef CROSSPOINT_WEB_AUTH_USER
@@ -20,7 +23,6 @@ constexpr size_t DAV_COPY_BUFFER_SIZE = 256;
 #ifndef CROSSPOINT_WEB_AUTH_PASSWORD
 #define CROSSPOINT_WEB_AUTH_PASSWORD "crosspoint"
 #endif
-
 // RFC 1123 date format helper: "Sun, 06 Nov 1994 08:49:37 GMT"
 // ESP32 doesn't have real-time clock set by default, so we use a fixed epoch date
 // as a fallback. The date is not critical for WebDAV Class 1 operations.
@@ -96,7 +98,7 @@ void WebDAVHandler::raw(WebServer& server, const String& uri, HTTPRaw& raw) {
     _putExisted = Storage.exists(_putPath.c_str());
 
     if (_putExisted) {
-      FsFile existing = Storage.open(_putPath.c_str());
+      HalFile existing = Storage.open(_putPath.c_str());
       if (existing && existing.isDirectory()) {
         existing.close();
         _putOk = false;
@@ -117,7 +119,7 @@ void WebDAVHandler::raw(WebServer& server, const String& uri, HTTPRaw& raw) {
 
   } else if (raw.status == RAW_WRITE) {
     if (_putFile && _putOk) {
-      esp_task_wdt_reset();
+      resetTaskWatchdogIfSubscribed();
       size_t written = _putFile.write(raw.buf, raw.currentSize);
       if (written != raw.currentSize) {
         _putOk = false;
@@ -125,22 +127,15 @@ void WebDAVHandler::raw(WebServer& server, const String& uri, HTTPRaw& raw) {
     }
 
   } else if (raw.status == RAW_END) {
-    if (_putFile) _putFile.close();
+    // close() writes the final size: a failed close must not replace the original.
+    if (_putFile && !_putFile.close()) _putOk = false;
     if (_putOk) {
       String tempPath;
       if (!makeDavTempPath(_putPath, tempPath)) {
         _putOk = false;
         return;
       }
-      if (_putExisted) Storage.remove(_putPath.c_str());
-      FsFile tmp = Storage.open(tempPath.c_str());
-      if (tmp) {
-        _putOk = tmp.rename(_putPath.c_str());
-        tmp.close();
-      } else {
-        _putOk = false;
-      }
-      if (!_putOk) Storage.remove(tempPath.c_str());
+      _putOk = Storage.replaceFile(tempPath.c_str(), _putPath.c_str());
     }
     LOG_DBG("DAV", "PUT END: %u bytes, ok=%d", raw.totalSize, _putOk);
 
@@ -218,13 +213,18 @@ void WebDAVHandler::handlePropfind(WebServer& s) {
 
   LOG_DBG("DAV", "PROPFIND %s depth=%d", path.c_str(), depth);
 
+  if (isProtectedPath(path)) {
+    s.send(403, "text/plain", "Forbidden");
+    return;
+  }
+
   // Check if path exists
   if (!Storage.exists(path.c_str()) && path != "/") {
     s.send(404, "text/plain", "Not Found");
     return;
   }
 
-  FsFile root = Storage.open(path.c_str());
+  HalFile root = Storage.open(path.c_str());
   if (!root) {
     if (path == "/") {
       // Root should always work — send minimal response
@@ -271,7 +271,7 @@ void WebDAVHandler::handlePropfind(WebServer& s) {
       LOG_ERR("DAV", "Failed to allocate PROPFIND name buffer");
       return;
     }
-    FsFile file = root.openNextFile();
+    HalFile file = root.openNextFile();
     while (file) {
       file.getName(name.get(), DAV_FILE_NAME_BUFFER_SIZE);
       String fileName(name.get());
@@ -279,8 +279,8 @@ void WebDAVHandler::handlePropfind(WebServer& s) {
       // Skip hidden/protected items
       bool shouldHide = fileName.startsWith(".");
       if (!shouldHide) {
-        for (size_t i = 0; i < HIDDEN_ITEMS_COUNT; i++) {
-          if (fileName.equals(HIDDEN_ITEMS[i])) {
+        for (const auto* item : FsHelpers::HIDDEN_ITEMS) {
+          if (fileName.equals(item)) {
             shouldHide = true;
             break;
           }
@@ -301,7 +301,7 @@ void WebDAVHandler::handlePropfind(WebServer& s) {
 
       file.close();
       yield();
-      esp_task_wdt_reset();
+      resetTaskWatchdogIfSubscribed();
       file = root.openNextFile();
     }
   }
@@ -360,7 +360,7 @@ void WebDAVHandler::handleGet(WebServer& s) {
     return;
   }
 
-  FsFile file = Storage.open(path.c_str());
+  HalFile file = Storage.open(path.c_str());
   if (!file) {
     s.send(500, "text/plain", "Failed to open file");
     return;
@@ -373,12 +373,29 @@ void WebDAVHandler::handleGet(WebServer& s) {
   }
 
   String contentType = getMimeType(path);
-  s.setContentLength(file.size());
+  const size_t fileSize = file.size();
+  file.close();
+
+  s.setContentLength(fileSize);
   s.send(200, contentType.c_str(), "");
 
+  // **This used to be `client.write(file)`, and it sent exactly one byte.**
+  //
+  // It worked while `Storage.open()` returned an SdFat `FsFile`, which derives
+  // from `Stream`: the call matched `NetworkClient::write(Stream&)` and streamed
+  // the file. `HalFile` derives from `Print`, not `Stream` (lib/hal/HalStorage.h),
+  // so that overload stopped matching, the compiler took `HalFile::operator bool()`
+  // instead, promoted the `true` to `uint8_t`, and wrote a single `0x01`. **The
+  // call site never changed; its meaning did**, and nothing warned because every
+  // step is a legal conversion.
+  //
+  // The reply still carried the real Content-Length, so a client waited for a
+  // body that never arrived and reported a truncated transfer rather than an
+  // error, which is why this reads as a flaky network rather than a server bug.
   NetworkClient client = s.client();
-  client.write(file);
-  file.close();
+  if (!Storage.readFileToStream(path.c_str(), client)) {
+    LOG_ERR("DAV", "GET %s: failed to stream file", path.c_str());
+  }
 }
 
 // ── HEAD ─────────────────────────────────────────────────────────────────────
@@ -397,7 +414,7 @@ void WebDAVHandler::handleHead(WebServer& s) {
     return;
   }
 
-  FsFile file = Storage.open(path.c_str());
+  HalFile file = Storage.open(path.c_str());
   if (!file) {
     s.send(500, "text/plain", "");
     return;
@@ -430,13 +447,16 @@ void WebDAVHandler::handlePut(WebServer& s) {
   if (!_putOk) {
     String tempPath;
     if (makeDavTempPath(path, tempPath)) {
-      Storage.remove(tempPath.c_str());
+      // A failed replace may already have removed the original; the temp is then the only copy.
+      if (!_putExisted || Storage.exists(path.c_str())) Storage.remove(tempPath.c_str());
     }
     s.send(500, "text/plain", "Write failed - incomplete upload or disk full");
     return;
   }
 
-  clearEpubCacheIfNeeded(path);
+  clearBookCache(path.c_str());
+  sleepImageChanged(path.c_str());
+  if (library::isLibraryBookFile(path.c_str())) library::markLibraryIndexDirty();
   s.send(_putExisted ? 204 : 201);
   LOG_DBG("DAV", "PUT complete: %s", path.c_str());
 }
@@ -462,7 +482,7 @@ void WebDAVHandler::handleDelete(WebServer& s) {
     return;
   }
 
-  FsFile file = Storage.open(path.c_str());
+  HalFile file = Storage.open(path.c_str());
   if (!file) {
     s.send(500, "text/plain", "Failed to open");
     return;
@@ -470,7 +490,7 @@ void WebDAVHandler::handleDelete(WebServer& s) {
 
   if (file.isDirectory()) {
     // Check if directory is empty
-    FsFile entry = file.openNextFile();
+    HalFile entry = file.openNextFile();
     if (entry) {
       entry.close();
       file.close();
@@ -485,8 +505,7 @@ void WebDAVHandler::handleDelete(WebServer& s) {
     }
   } else {
     file.close();
-    clearEpubCacheIfNeeded(path);
-    if (Storage.remove(path.c_str())) {
+    if (removeBookFile(path.c_str())) {
       s.send(204);
     } else {
       s.send(500, "text/plain", "Failed to delete file");
@@ -584,21 +603,23 @@ void WebDAVHandler::handleMove(WebServer& s) {
     return;
   }
 
-  if (dstExists) {
-    Storage.remove(dstPath.c_str());
+  if (dstExists && !removeBookFile(dstPath.c_str())) {
+    s.send(500, "text/plain", "Failed to remove destination");
+    return;
   }
 
-  FsFile file = Storage.open(srcPath.c_str());
+  HalFile file = Storage.open(srcPath.c_str());
   if (!file) {
     s.send(500, "text/plain", "Failed to open source");
     return;
   }
 
-  clearEpubCacheIfNeeded(srcPath);
-  bool success = file.rename(dstPath.c_str());
+  clearBookCache(srcPath.c_str());
   file.close();
+  const bool success = ClippingStore::moveBook(srcPath.c_str(), dstPath.c_str());
 
   if (success) {
+    if (!dstExists) sleepImageChanged(dstPath.c_str());
     s.send(dstExists ? 204 : 201);
   } else {
     s.send(500, "text/plain", "Move failed");
@@ -634,7 +655,7 @@ void WebDAVHandler::handleCopy(WebServer& s) {
     return;
   }
 
-  FsFile srcFile = Storage.open(srcPath.c_str());
+  HalFile srcFile = Storage.open(srcPath.c_str());
   if (!srcFile) {
     s.send(500, "text/plain", "Failed to open source");
     return;
@@ -668,7 +689,7 @@ void WebDAVHandler::handleCopy(WebServer& s) {
     Storage.remove(dstPath.c_str());
   }
 
-  FsFile dstFile;
+  HalFile dstFile;
   if (!Storage.openFileForWrite("DAV", dstPath, dstFile)) {
     srcFile.close();
     s.send(500, "text/plain", "Failed to create destination");
@@ -685,9 +706,12 @@ void WebDAVHandler::handleCopy(WebServer& s) {
   }
   bool copyOk = true;
   while (srcFile.available()) {
-    esp_task_wdt_reset();
+    resetTaskWatchdogIfSubscribed();
     int bytesRead = srcFile.read(buf.get(), DAV_COPY_BUFFER_SIZE);
-    if (bytesRead <= 0) break;
+    if (bytesRead <= 0) {
+      copyOk = bytesRead == 0;
+      break;
+    }
     size_t written = dstFile.write(buf.get(), bytesRead);
     if (written != (size_t)bytesRead) {
       copyOk = false;
@@ -699,6 +723,9 @@ void WebDAVHandler::handleCopy(WebServer& s) {
   dstFile.close();
 
   if (copyOk) {
+    sleepImageChanged(dstPath.c_str());
+    if (dstExists) clearBookCache(dstPath.c_str());  // the old book's cache does not match the new content
+    if (library::isLibraryBookFile(dstPath.c_str())) library::markLibraryIndexDirty();
     s.send(dstExists ? 204 : 201);
   } else {
     Storage.remove(dstPath.c_str());
@@ -816,6 +843,9 @@ void WebDAVHandler::urlEncodePath(const String& path, String& out) const {
 }
 
 bool WebDAVHandler::isProtectedPath(const String& path) const {
+  // Covers the credential stores' 8.3 aliases, which no segment check can map.
+  if (protectedpaths::isSensitivePath(path.c_str())) return true;
+
   // Check every segment of the path, not just the last one.
   // This prevents access to e.g. /.hidden/somefile or /System Volume Information/foo
   int start = 0;
@@ -827,12 +857,17 @@ bool WebDAVHandler::isProtectedPath(const String& path) const {
     int end = path.indexOf('/', start);
     if (end == -1) end = path.length();
 
-    String segment = path.substring(start, end);
+    // SdFat skips leading spaces and drops trailing dots and spaces when it
+    // opens a name, so check the name it would actually open.
+    int first = start;
+    int last = end;
+    while (first < last && path.charAt(first) == ' ') first++;
+    if (path.charAt(first) == '.') return true;
+    while (last > first && (path.charAt(last - 1) == '.' || path.charAt(last - 1) == ' ')) last--;
+    String segment = path.substring(first, last);
 
-    if (segment.startsWith(".")) return true;
-
-    for (size_t i = 0; i < HIDDEN_ITEMS_COUNT; i++) {
-      if (segment.equals(HIDDEN_ITEMS[i])) return true;
+    for (const auto* item : FsHelpers::HIDDEN_ITEMS) {
+      if (segment.equals(item)) return true;
     }
 
     start = end + 1;
@@ -855,27 +890,10 @@ bool WebDAVHandler::getOverwrite(WebServer& s) const {
   return true;  // Default is T
 }
 
-void WebDAVHandler::clearEpubCacheIfNeeded(const String& path) const {
-  if (FsHelpers::detectFileType(path.c_str()) == FsHelpers::FileType::Epub) {
-    Epub(path.c_str(), "/.crosspoint").clearCache();
-    LOG_DBG("DAV", "Cleared epub cache for: %s", path.c_str());
-  }
-}
-
-String WebDAVHandler::getMimeType(const String& path) const {
-  switch (FsHelpers::detectFileType(path.c_str())) {
-    case FsHelpers::FileType::Epub:
-      return "application/epub+zip";
-    case FsHelpers::FileType::Pdf:
-      return "application/pdf";
-    case FsHelpers::FileType::Text:
-      return "text/plain";
-    case FsHelpers::FileType::Directory:
-    case FsHelpers::FileType::Xtc:
-    case FsHelpers::FileType::Image:
-    case FsHelpers::FileType::Other:
-      break;
-  }
+String WebDAVHandler::getMimeType(const String& path) {
+  if (FsHelpers::hasEpubExtension(path)) return "application/epub+zip";
+  if (FsHelpers::checkFileExtension(path, ".pdf")) return "application/pdf";
+  if (FsHelpers::hasTxtExtension(path)) return "text/plain";
   if (FsHelpers::checkFileExtension(path, ".html") || FsHelpers::checkFileExtension(path, ".htm")) return "text/html";
   if (FsHelpers::checkFileExtension(path, ".css")) return "text/css";
   if (FsHelpers::checkFileExtension(path, ".js")) return "application/javascript";

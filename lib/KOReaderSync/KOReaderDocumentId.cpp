@@ -45,7 +45,7 @@ size_t KOReaderDocumentId::getOffset(int i) {
 }
 
 std::string KOReaderDocumentId::calculate(const std::string& filePath) {
-  FsFile file;
+  HalFile file;
   if (!Storage.openFileForRead("KODoc", filePath, file)) {
     LOG_DBG("KODoc", "Failed to open file: %s", filePath.c_str());
     return "";
@@ -84,15 +84,18 @@ std::string KOReaderDocumentId::calculate(const std::string& filePath) {
 
     // Read up to CHUNK_SIZE bytes
     const size_t bytesToRead = std::min(CHUNK_SIZE, fileSize - offset);
-    const size_t bytesRead = file.read(buffer.get(), bytesToRead);
+    const int bytesRead = file.read(buffer.get(), bytesToRead);
+    if (bytesRead < 0) {  // an SD error must not produce a hash of partial data
+      LOG_ERR("KODoc", "Read failed at offset %zu", offset);
+      file.close();
+      return "";
+    }
 
     if (bytesRead > 0) {
       md5.add(buffer.get(), bytesRead);
       totalBytesRead += bytesRead;
     }
   }
-
-  file.close();
 
   // Calculate final hash
   md5.calculate();

@@ -2,6 +2,8 @@
 #include <Print.h>
 
 #include <algorithm>
+#include <deque>
+#include <optional>
 #include <vector>
 
 #include "Epub.h"
@@ -17,6 +19,8 @@ class ContentOpfParser final : public Print {
     IN_BOOK_TITLE,
     IN_BOOK_AUTHOR,
     IN_BOOK_LANGUAGE,
+    IN_BOOK_IDENTIFIER,
+    IN_META_TEXT,
     IN_MANIFEST,
     IN_SPINE,
     IN_GUIDE,
@@ -28,22 +32,41 @@ class ContentOpfParser final : public Print {
   XML_Parser parser = nullptr;
   ParserState state = START;
   BookMetadataCache* cache;
-  FsFile tempItemStore;
+  const bool metadataOnly;
+  bool metadataComplete = false;
+  HalFile tempItemStore;
   std::string coverItemId;
+  bool hasExplicitStartReference = false;
+  // XML character data is allowed to arrive in several callbacks for one text
+  // node (notably around character references). Keep whitespace and creator
+  // separation as element state rather than inferring either from callbacks.
+  bool metadataSpacePending = false;
+  bool authorSeparatorPending = false;
 
-  // Index for fast idref→href lookup (used only for large EPUBs)
+  std::string identifierText;
+  std::string identifierScheme;
+  std::string metaText;
+  std::string metaProperty;
+  std::string metaRefines;
+  std::string metaId;
+  struct CollectionMetadata {
+    std::string id;
+    std::string title;
+    std::optional<float> index;
+    bool isSeries = false;
+  };
+  std::vector<CollectionMetadata> collectionCandidates;
+  std::string calibreSeries;
+  std::optional<float> calibreSeriesIndex;
+
+  // Index for fast idref→href lookup (binary search over .items.bin)
   struct ItemIndexEntry {
     uint32_t idHash;      // FNV-1a hash of itemId
     uint16_t idLen;       // length for collision reduction
     uint32_t fileOffset;  // offset in .items.bin
   };
-  std::vector<ItemIndexEntry> itemIndex;
+  std::deque<ItemIndexEntry> itemIndex;
   bool useItemIndex = false;
-
-  // Always build the fast hash index — the memory cost (~12 bytes per manifest item)
-  // is negligible even for small EPUBs, and the linear scan slow path could take
-  // 200ms per spine item for modest manifests (see TODO in ContentOpfParser.cpp).
-  static constexpr uint16_t LARGE_SPINE_THRESHOLD = 0;
 
   // FNV-1a hash function
   static uint32_t fnvHash(const std::string& s) {
@@ -63,6 +86,10 @@ class ContentOpfParser final : public Print {
   std::string title;
   std::string author;
   std::string language;
+  std::string isbn;
+  std::string asin;
+  std::string series;
+  std::optional<float> seriesIndex;
   std::string tocNcxPath;
   std::string tocNavPath;  // EPUB 3 nav document path
   std::string coverItemHref;
@@ -71,8 +98,12 @@ class ContentOpfParser final : public Print {
   std::vector<std::string> cssFiles;  // CSS stylesheet paths
 
   explicit ContentOpfParser(const std::string& cachePath, const std::string& baseContentPath, const size_t xmlSize,
-                            BookMetadataCache* cache)
-      : cachePath(cachePath), baseContentPath(baseContentPath), remainingSize(xmlSize), cache(cache) {}
+                            BookMetadataCache* cache, const bool metadataOnly = false)
+      : cachePath(cachePath),
+        baseContentPath(baseContentPath),
+        remainingSize(xmlSize),
+        cache(cache),
+        metadataOnly(metadataOnly) {}
   ~ContentOpfParser() override;
 
   bool setup();

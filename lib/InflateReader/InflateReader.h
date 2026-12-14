@@ -3,7 +3,6 @@
 #include <uzlib.h>
 
 #include <cstddef>
-#include <memory>
 
 // Return value for readAtMost().
 enum class InflateStatus {
@@ -14,28 +13,19 @@ enum class InflateStatus {
 
 // Streaming deflate decompressor wrapping uzlib.
 //
+// NOTE: retained for FontDecompressor's tiny one-shot flash-resident group
+// decompressions, PDF flate streams, and dictzip. Throughput paths (zip
+// entries, PNG IDAT) use InflateStream (lib/miniz).
+//
+// uzlib_uncomp is the first member so a callback can recover the enclosing
+// object with reinterpret_cast (DictZip). The 32KB window is never on the
+// stack: init(true) borrows one shared heap buffer, and initWithSegments()
+// uses caller-owned 8KB blocks.
+//
 // Two modes:
 //   init(false)  — one-shot: input is a contiguous buffer, call read() once.
-//   init(true)   — streaming: borrows a shared ring buffer for back-references
+//   init(true)   — streaming: borrows the shared ring buffer for back-references
 //                  across multiple read() / readAtMost() calls.
-//
-// Streaming callback pattern:
-//   Attach caller state with setUserContext(), then read it from
-//   uncomp->user_context inside the callback:
-//
-//     struct MyCtx {
-//       InflateReader reader;
-//       FsFile* file;
-//       // ...
-//     };
-//     static int myCb(struct uzlib_uncomp* u) {
-//       MyCtx* ctx = static_cast<MyCtx*>(u->user_context);
-//       // ... fill u->source / u->source_limit, return first byte
-//     }
-//     MyCtx ctx;
-//     ctx.reader.init(true);
-//     ctx.reader.setUserContext(&ctx);
-//     ctx.reader.setReadCallback(myCb);
 //
 class InflateReader {
  public:
@@ -45,12 +35,28 @@ class InflateReader {
   InflateReader(const InflateReader&) = delete;
   InflateReader& operator=(const InflateReader&) = delete;
 
-  // Initialise decompressor. streaming=true borrows a bounded shared ring buffer
-  // needed when read() or readAtMost() will be called multiple times.
-  // Returns false only in streaming mode if that shared buffer is already in use.
+  // Size of the streaming ring buffer.
+  static constexpr size_t RING_BYTES = 32768;
+
+  // initWithSegments() takes the ring as RING_SEGMENTS separate blocks of
+  // RING_SEGMENT_BYTES, so a streaming decode never needs one contiguous 32KB
+  // block — on a fragmented heap the largest free block sits just under 32KB
+  // long before total free memory runs out.
+  static constexpr size_t RING_SEGMENT_BYTES = 8192;
+  static constexpr size_t RING_SEGMENTS = RING_BYTES / RING_SEGMENT_BYTES;
+
+  // Initialise decompressor. streaming=true borrows the shared ring buffer.
+  // Returns false only in streaming mode if that buffer is already in use or
+  // cannot be allocated.
   bool init(bool streaming = false);
 
-  // Release the ring buffer and reset internal state.
+  // Initialise streaming mode over caller-owned ring segments, each
+  // RING_SEGMENT_BYTES. The segments must outlive the reader; deinit() does not
+  // free them. Returns false if any segment is null (e.g. a forwarded failed
+  // allocation), leaving the reader deinitialised.
+  bool initWithSegments(uint8_t* const (&segments)[RING_SEGMENTS]);
+
+  // Release the shared ring (only if this reader owns it) and reset state.
   void deinit();
 
   // Release the shared streaming buffer when no streaming reader is active.
@@ -62,12 +68,11 @@ class InflateReader {
   void setSource(const uint8_t* src, size_t len);
 
   // Set a uzlib-compatible read callback for streaming input.
-  // See class-level comment for the expected callback/context struct pattern.
   void setReadCallback(int (*cb)(uzlib_uncomp*));
   void setUserContext(void* ctx);
 
   // Consume the 2-byte zlib header (CMF + FLG) from the input stream.
-  // Call this once before the first read() when input is zlib-wrapped (e.g. PNG IDAT).
+  // Call this once before the first read() when input is zlib-wrapped.
   void skipZlibHeader();
 
   // Decompress exactly len bytes into dest.
@@ -80,13 +85,14 @@ class InflateReader {
   // and Error on failure.
   InflateStatus readAtMost(uint8_t* dest, size_t maxLen, size_t* produced);
 
-  // Returns a pointer to the underlying TINF_DATA.
-  // Useful for advanced streaming setups where the callback needs access to the
-  // uzlib struct directly (e.g. updating source/source_limit).
-  uzlib_uncomp* raw() { return decomp.get(); }
+  // Pointer to the underlying uzlib state. First member, so this is also the
+  // address of the InflateReader.
+  uzlib_uncomp* raw() { return &decomp; }
 
  private:
-  std::unique_ptr<uzlib_uncomp> decomp;
+  // Must stay the first member (DictZip / tests cast uzlib_uncomp* back).
+  uzlib_uncomp decomp{};
   uint8_t* ringBuffer = nullptr;
   bool usingSharedRingBuffer = false;
+  bool streamingMode = false;
 };

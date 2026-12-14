@@ -64,7 +64,7 @@ void GamesActivity::render(RenderLock&&) {
   const int contentTop = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
   const int contentHeight = pageHeight - contentTop - metrics.buttonHintsHeight - metrics.verticalSpacing;
 
-  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, "Games");
+  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, tr(STR_GAMES));
   GUI.drawList(renderer, Rect{0, contentTop, pageWidth, contentHeight}, GAME_COUNT, selectorIndex,
                [](int index) { return std::string(gameTitle(index)); }, nullptr,
                [](int) { return UIIcon::Book; });

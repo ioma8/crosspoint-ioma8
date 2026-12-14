@@ -2,48 +2,6 @@
 
 #include <Utf8.h>
 
-namespace {
-
-// Convert Latin uppercase letters (ASCII plus Latin-1 supplement) to lowercase
-uint32_t toLowerLatinImpl(const uint32_t cp) {
-  if (cp >= 'A' && cp <= 'Z') {
-    return cp - 'A' + 'a';
-  }
-  if ((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00DE)) {
-    return cp + 0x20;
-  }
-
-  switch (cp) {
-    case 0x0152:      // Œ
-      return 0x0153;  // œ
-    case 0x0178:      // Ÿ
-      return 0x00FF;  // ÿ
-    case 0x1E9E:      // ẞ
-      return 0x00DF;  // ß
-    default:
-      return cp;
-  }
-}
-
-// Convert Cyrillic uppercase letters to lowercase
-// Cyrillic uppercase range 0x0410-0x042F maps to lowercase by adding 0x20
-// Special case: Cyrillic capital IO (0x0401) maps to lowercase io (0x0451)
-uint32_t toLowerCyrillicImpl(const uint32_t cp) {
-  if (cp >= 0x0410 && cp <= 0x042F) {
-    return cp + 0x20;
-  }
-  if (cp == 0x0401) {
-    return 0x0451;
-  }
-  return cp;
-}
-
-}  // namespace
-
-uint32_t toLowerLatin(const uint32_t cp) { return toLowerLatinImpl(cp); }
-
-uint32_t toLowerCyrillic(const uint32_t cp) { return toLowerCyrillicImpl(cp); }
-
 bool isLatinLetter(const uint32_t cp) {
   if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) {
     return true;
@@ -51,6 +9,11 @@ bool isLatinLetter(const uint32_t cp) {
 
   if (((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00F6) || (cp >= 0x00F8 && cp <= 0x00FF)) &&
       cp != 0x00D7 && cp != 0x00F7) {
+    return true;
+  }
+
+  // Latin Extended-A (U+0100..U+017F): Polish, Czech, Hungarian, Turkish, etc.
+  if (cp >= 0x0100 && cp <= 0x017F) {
     return true;
   }
 
@@ -273,6 +236,30 @@ std::vector<CodepointInfo> collectCodepoints(const std::string& word) {
             case 0x0079:
               composed = 0x00FD;
               break;  // y -> ý
+            case 0x0043:
+              composed = 0x0106;
+              break;  // C -> Ć
+            case 0x0063:
+              composed = 0x0107;
+              break;  // c -> ć
+            case 0x004E:
+              composed = 0x0143;
+              break;  // N -> Ń
+            case 0x006E:
+              composed = 0x0144;
+              break;  // n -> ń
+            case 0x0053:
+              composed = 0x015A;
+              break;  // S -> Ś
+            case 0x0073:
+              composed = 0x015B;
+              break;  // s -> ś
+            case 0x005A:
+              composed = 0x0179;
+              break;  // Z -> Ź
+            case 0x007A:
+              composed = 0x017A;
+              break;  // z -> ź
             default:
               break;
           }
@@ -373,6 +360,18 @@ std::vector<CodepointInfo> collectCodepoints(const std::string& word) {
               break;
           }
           break;
+        case 0x0307:  // dot above (Polish Ż)
+          switch (prev) {
+            case 0x005A:
+              composed = 0x017B;
+              break;  // Z -> Ż
+            case 0x007A:
+              composed = 0x017C;
+              break;  // z -> ż
+            default:
+              break;
+          }
+          break;
         case 0x0327:  // cedilla
           switch (prev) {
             case 0x0043:
@@ -381,6 +380,24 @@ std::vector<CodepointInfo> collectCodepoints(const std::string& word) {
             case 0x0063:
               composed = 0x00E7;
               break;  // c -> ç
+            default:
+              break;
+          }
+          break;
+        case 0x0328:  // ogonek (Polish Ą, Ę)
+          switch (prev) {
+            case 0x0041:
+              composed = 0x0104;
+              break;  // A -> Ą
+            case 0x0061:
+              composed = 0x0105;
+              break;  // a -> ą
+            case 0x0045:
+              composed = 0x0118;
+              break;  // E -> Ę
+            case 0x0065:
+              composed = 0x0119;
+              break;  // e -> ę
             default:
               break;
           }
